@@ -348,7 +348,7 @@ void WayfireClock::open_selector()
         p->queue_allocate();
     };
 
-    rebind();
+//    rebind();
 
 
     /* The revealer's new size is only committed on the next layout pass, so
@@ -359,7 +359,7 @@ void WayfireClock::open_selector()
     {
         rebind();
         return false;
-    }, 50);
+    }, 100);
 
 }
 
