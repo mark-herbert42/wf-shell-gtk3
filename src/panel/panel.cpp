@@ -30,6 +30,7 @@
 #include "widgets/window-list/window-list.hpp"
 #include "widgets/notifications/notification-center.hpp"
 #include "widgets/tray/tray.hpp"
+#include "widgets/backlight/backlight.hpp"
 
 #include "wf-autohide-window.hpp"
 
@@ -180,6 +181,15 @@ class WayfirePanel::impl
     #warning "Pulse not found, volume widget will not be available."
             std::cerr << "Built without pulse support, volume widget "
                          " is not available." << std::endl;
+#endif
+        }
+
+        if (name == "backlight")
+        {
+            return Widget(new WayfireBacklight(output));
+#ifndef HAVE_DDCUTIL
+            std::cout << "Built without DDC/CI support, backlight widget "
+                         " doesn’t support external monitors." << std::endl;
 #endif
         }
 

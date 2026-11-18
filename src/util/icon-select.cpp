@@ -12,8 +12,8 @@ std::string icon_from_range(std::map<double, std::vector<std::string>> icons, do
             auto theme = Gtk::IconTheme::get_for_screen(Gdk::Display::get_default()->get_default_screen());
             if (!theme)
             {
-                // let’s stick to standard icons in this case
-                return *pair.second.end();
+                // let’s stick to the last (most generic) icon in this case
+                return *pair.second.rbegin();
             }
 
             for (auto name : pair.second)

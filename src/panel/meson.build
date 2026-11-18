@@ -16,9 +16,18 @@ widget_sources = ['widgets/battery.cpp',
                   'widgets/tray/watcher.cpp',
                   'widgets/tray/tray.cpp',
                   'widgets/tray/item.cpp',
-                  'widgets/tray/host.cpp']
+                  'widgets/tray/host.cpp',
+                  'widgets/backlight/backlight.cpp',
+                  'widgets/backlight/sysfs.cpp']
 
 deps = [gtkmm, wayland_client, libutil, wf_protos, wfconfig, gtklayershell, xkbregistry, json,  dbusmenu_gtk, mateweather]
+
+if ddcutil.found()
+  widget_sources += 'widgets/backlight/ddcutil.cpp'
+  deps += ddcutil
+else
+  message('Libddcutil not found, light widget will not support external monitors.')
+endif
 
 if libpulse.found()
   widget_sources += 'widgets/volume.cpp'

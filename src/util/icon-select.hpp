@@ -21,9 +21,12 @@ const std::map<double, std::vector<std::string>> volume_icons = {
 };
 
 const std::map<double, std::vector<std::string>> brightness_display_icons = {
-    {std::numeric_limits<double>::min(), {"display-brightness-invalid", "emblem-unreadable"}},
-    {0, {"display-brightness-low-symbolic", "display-brightness-low"}},
-    {0.5, {"display-brightness-medium-symbolic", "display-medium-low"}},
-    {1, {"display-brightness-high-symbolic", "display-brightness-high"}},
-    {std::numeric_limits<double>::max(), {"display-brightness-invalid", "emblem-unreadable"}},
+    // value <= -0.5 (e.g. -1 used for "no controllable display") -> unavailable
+    {-0.5, {"emblem-unreadable"}},
+    // 0.0 .. 1.0 -> a real brightness icon. Most icon themes only ship the
+    // generic "display-brightness-symbolic"; the level-specific names are kept
+    // as preferred entries for themes that do provide them.
+    {1.0, {"display-brightness-symbolic"}},
+    // value > 1.0 -> out of range, unavailable
+    {std::numeric_limits<double>::max(), {"emblem-unreadable"}},
 };

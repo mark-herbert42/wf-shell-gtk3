@@ -21,6 +21,7 @@ gtkmm          = dependency('gtkmm-3.0', version: '>=3.24')
 wfconfig       = dependency('wf-config', version: '>=0.7.0') #TODO fallback submodule
 gtklayershell  = dependency('gtk-layer-shell-0', version: '>= 0.6', fallback: ['gtk-layer-shell', 'gtk_layer_shell'])
 libpulse       = dependency('libpulse', required : get_option('pulse'))
+ddcutil        = dependency('ddcutil', required: get_option('ddcutil'))
 dbusmenu_gtk   = dependency('dbusmenu-gtk3-0.4')
 libgvc         = subproject('gvc', default_options: ['static=true'], required : get_option('pulse'))
 xkbregistry    = dependency('xkbregistry')
@@ -33,6 +34,10 @@ endif
 if libpulse.found()
   libgvc = libgvc.get_variable('libgvc_dep')
   add_project_arguments('-DHAVE_PULSE=1', language : 'cpp')
+endif
+
+if ddcutil.found()
+  add_project_arguments('-DHAVE_DDCUTIL=1', language : 'cpp')
 endif
 
 needs_libinotify = ['freebsd', 'dragonfly'].contains(host_machine.system())
