@@ -19,6 +19,31 @@ void show_err(std::string location, DDCA_Status status)
     }
 }
 
+// Resolve the DRM connector (e.g. "DP-3") for a display ref. ddcutil can hand
+// out a different DDCA_Display_Ref for the same physical monitor between the
+// startup info-list and a connection event, so the connector (not the ref) is
+// the stable identity we use to avoid registering the same monitor twice.
+static std::string connector_for_ref(DDCA_Display_Ref ref)
+{
+    DDCA_Display_Info2 *info = nullptr;
+    DDCA_Status status = ddca_get_display_info2(ref, &info);
+    if (status || !info)
+    {
+        return "";
+    }
+
+    std::string conn = std::string(info->drm_card_connector);
+    free(info);
+
+    auto dash = conn.find("-");
+    if (dash != std::string::npos)
+    {
+        conn = conn.substr(dash + 1);
+    }
+
+    return conn;
+}
+
 class WfLightDdcaControl : public WfLightControl
 {
   private:
@@ -231,6 +256,25 @@ void DdcaSurveillor::on_display_change(DDCA_Display_Status_Event event)
     {
         if (event.event_type == DDCA_EVENT_DISPLAY_CONNECTED)
         {
+            // Displays present at startup are already handled by catch_up_widget.
+            // ddcutil may report the same monitor under a different display ref
+            // on a connection event, so match on the stable connector rather
+            // than the ref to avoid registering (and listing) it twice.
+            std::string conn = connector_for_ref(event.dref);
+            if (!conn.empty())
+            {
+                for (auto& [ref, ctrls] : DdcaSurveillor::get().ref_to_controls)
+                {
+                    for (auto& c : ctrls)
+                    {
+                        if (c->get_connector() == conn)
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+
             auto& controls = DdcaSurveillor::get().ref_to_controls[event.dref];
             for (auto& widget : DdcaSurveillor::get().widgets)
             {

@@ -3,6 +3,9 @@
 #include <fstream>
 #include <iostream>
 #include <algorithm>
+#include <chrono>
+#include <mutex>
+#include <map>
 extern "C" {
 #include <sys/inotify.h>
 #include <unistd.h>
@@ -10,6 +13,40 @@ extern "C" {
 }
 
 #include "backlight.hpp"
+
+// Tracks brightness writes that we performed ourselves (e.g. the user dragging
+// a slider in the applet). When such a write makes the kernel emit an
+// IN_CLOSE_WRITE event, we must NOT treat it as an "external" change: we still
+// refresh every panel's bar/icon, but we don't pop the popover on the other
+// panels (which would steal focus and block the ongoing drag). The flag lives
+// for a short window because the inotify event arrives asynchronously, and is
+// guarded by a mutex since it is touched from both the main and the inotify
+// thread.
+namespace
+{
+    std::mutex g_self_write_mutex;
+    std::map<std::string, std::chrono::steady_clock::time_point> g_self_writes;
+
+    void mark_self_write(const std::string& path)
+    {
+        std::lock_guard<std::mutex> lock(g_self_write_mutex);
+        g_self_writes[path] = std::chrono::steady_clock::now();
+    }
+
+    bool consume_self_write(const std::string& path)
+    {
+        std::lock_guard<std::mutex> lock(g_self_write_mutex);
+        auto it = g_self_writes.find(path);
+        if (it == g_self_writes.end())
+        {
+            return false;
+        }
+
+        auto age = std::chrono::steady_clock::now() - it->second;
+        g_self_writes.erase(it);
+        return age < std::chrono::milliseconds(500);
+    }
+}
 
 class WfLightSysfsControl : public WfLightControl
 {
@@ -81,6 +118,10 @@ class WfLightSysfsControl : public WfLightControl
 
     void set_brightness(double brightness) override
     {
+        // mark this as a self-induced write before touching the file, so the
+        // resulting inotify event updates bars without popping other popovers
+        mark_self_write(path);
+
         std::ofstream b_file(path + "/brightness");
         if (!b_file.is_open())
         {
@@ -154,6 +195,10 @@ class WfLightSysfsDbusSystemdControl : public WfLightSysfsControl
 
     void set_brightness(double brightness) override
     {
+        // systemd-logind will write the sysfs file for us; treat the resulting
+        // inotify event as self-induced so other panels don't pop their popover
+        mark_self_write(path);
+
         auto params = Glib::VariantContainerBase::create_tuple({
             Glib::Variant<Glib::ustring>::create("backlight"),
             Glib::Variant<Glib::ustring>::create(name),
@@ -258,11 +303,15 @@ void SysfsSurveillor::handle_inotify_events()
                 {
                     // update every control
                     auto controls = wd_to_path_controls[event->wd].second;
-                    Glib::signal_idle().connect_once([controls] ()
+                    // a write we made ourselves must not pop the popover on the
+                    // other panels; an external change (e.g. the "light" CLI)
+                    // should notify every panel.
+                    bool popup = !consume_self_write(wd_to_path_controls[event->wd].first.string());
+                    Glib::signal_idle().connect_once([controls, popup] ()
                     {
                         for (auto control : controls)
                         {
-                            control->set_scale_target_value(control->get_brightness());
+                            control->set_scale_target_value(control->get_brightness(), popup);
                         }
                     });
                 }

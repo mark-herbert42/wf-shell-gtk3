@@ -40,7 +40,7 @@ class WfLightControl : public Gtk::Box
     virtual std::string get_name() = 0;
     WayfireBacklight *get_parent();
 
-    void set_scale_target_value(double value);
+    void set_scale_target_value(double value, bool popup = true);
     double get_scale_target_value();
     // a double from 0 to 1 for min to max
     virtual void set_brightness(double brightness) = 0;
@@ -148,16 +148,13 @@ class WayfireBacklight : public WayfireWidget
     void rem_control(WfLightControl *control);
 
     void update_icon();
-    void hide_unused();
 
   private:
     WayfireOutput *output;
 
     Gtk::Image icon;
     Gtk::Popover *popover;
-    Gtk::Box box, display_box, other_box;
-    Gtk::Label display_label, other_label;
-    Gtk::Separator disp_othr_sep;
+    Gtk::Box box;
     sigc::connection popover_timeout;
 
     WfOption<double> popup_timeout{"panel/light_popup_timeout"};

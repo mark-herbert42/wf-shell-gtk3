@@ -37,10 +37,20 @@ WayfireBacklight* WfLightControl::get_parent()
     return parent;
 }
 
-void WfLightControl::set_scale_target_value(double brightness)
+void WfLightControl::set_scale_target_value(double brightness, bool popup)
 {
     scale.set_target_value(brightness);
-    update_parent_icon();
+
+    if (popup)
+    {
+        update_parent_icon();
+    } else if (parent->ctrl_this_display.get() == this)
+    {
+        // keep the panel icon in sync, but don't pop the popover (used for
+        // changes we ourselves just wrote, so we don't fight the user's drag
+        // or pop the popover on the other panel)
+        parent->update_icon();
+    }
 }
 
 double WfLightControl::get_scale_target_value()
@@ -112,33 +122,17 @@ void WayfireBacklight::init(Gtk::HBox *container)
     button->show();
     popover = button->get_popover();
 
-    // layout
+    // layout: a single flat list of every detected monitor, each labelled with
+    // its connector. gtk3 can't tell which control is the panel's own display,
+    // so we no longer group them into "this"/"other".
     box.set_orientation(Gtk::Orientation::ORIENTATION_VERTICAL);
 
     auto set_spacing = [=] ()
     {
         box.set_spacing(spacing);
-        display_box.set_spacing(spacing);
-        other_box.set_spacing(spacing);
     };
     set_spacing();
     spacing.set_callback(set_spacing);
-
-    disp_othr_sep.set_orientation(Gtk::Orientation::ORIENTATION_HORIZONTAL);
-
-    display_label.set_text("This monitor");
-    display_box.pack_start(display_label);
-    display_box.set_orientation(Gtk::Orientation::ORIENTATION_VERTICAL);
-
-    other_label.set_text("Other monitors");
-    other_box.pack_start(other_label);
-    other_box.set_orientation(Gtk::Orientation::ORIENTATION_VERTICAL);
-
-    // the three sections live in the popover box; empty ones are hidden by
-    // hide_unused() once we know which controls we actually have
-    box.pack_start(display_box);
-    box.pack_start(disp_othr_sep);
-    box.pack_start(other_box);
 
     popover->add(box);
     popover->get_style_context()->add_class("backlight-popover");
@@ -150,61 +144,32 @@ void WayfireBacklight::init(Gtk::HBox *container)
     DdcaSurveillor::get().add_widget(this);
 #endif
 
-    // gtk only draws a widget once it and all of its ancestors have been
-    // shown; realize the whole popover subtree, then hide the empty sections.
+    // gtk only draws a widget once it and all of its ancestors have been shown
     box.show_all();
-    hide_unused();
     update_icon();
-}
-
-void WayfireBacklight::hide_unused()
-{
-    // hide the sections (and the separator) that have no controls in them
-    bool disp_show = ctrl_this_display != nullptr;
-    // other_box always contains at least its label
-    bool othr_show = other_box.get_children().size() > 1;
-
-    display_box.set_visible(disp_show);
-    other_box.set_visible(othr_show);
-    disp_othr_sep.set_visible(disp_show && othr_show);
 }
 
 void WayfireBacklight::add_control(std::shared_ptr<WfLightControl> control)
 {
-    // the first control we find is treated as the display this panel is on;
-    // every other control goes into the "other monitors" section. Both
-    // sections are always present in the box and shown/hidden by hide_unused().
+    // every control goes straight into the list. The first one we find is kept
+    // as the "primary" control used for the panel icon and mouse-wheel scroll.
     if (!ctrl_this_display)
     {
         ctrl_this_display = control;
-        display_box.pack_start(*control);
-        update_icon();
-    } else
-    {
-        other_box.pack_start(*control);
     }
 
-    // controls can be added after init (a device appearing at runtime), so
-    // make sure the freshly added subtree is actually shown
+    box.pack_start(*control);
+
+    // controls can be added after init (a device appearing at runtime)
     control->show_all();
 
-    hide_unused();
+    update_icon();
     controls.push_back(control);
 }
 
 void WayfireBacklight::rem_control(WfLightControl *control)
 {
-    if (control == ctrl_this_display.get())
-    {
-        display_box.remove(*control);
-        ctrl_this_display = nullptr;
-        update_icon();
-    } else
-    {
-        other_box.remove(*control);
-    }
-
-    hide_unused();
+    box.remove(*control);
 
     controls.erase(std::remove_if(controls.begin(), controls.end(),
         [control] (const std::shared_ptr<WfLightControl>& c)
@@ -212,6 +177,15 @@ void WayfireBacklight::rem_control(WfLightControl *control)
         return c.get() == control;
     }),
         controls.end());
+
+    // if the primary control went away, fall back to any remaining one so the
+    // panel icon keeps reflecting a real display
+    if (control == ctrl_this_display.get())
+    {
+        ctrl_this_display = controls.empty() ? nullptr : controls.front();
+    }
+
+    update_icon();
 }
 
 void WayfireBacklight::update_icon()
