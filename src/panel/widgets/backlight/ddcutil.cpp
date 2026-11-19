@@ -68,8 +68,15 @@ class WfLightDdcaControl : public WfLightControl
 
         DDCA_Non_Table_Vcp_Value value;
         status = ddca_get_non_table_vcp_value(handle, VCP_BRIGHTNESS_CODE, &value);
-        show_err("get max brightness", status);
-        max = value.mh << 8 | value.ml;
+        if (status)
+        {
+            // the display may have vanished between listing and opening it
+            show_err("get max brightness", status);
+            max = 100;
+        } else
+        {
+            max = value.mh << 8 | value.ml;
+        }
         ddca_close_display(handle);
 
         scale.set_target_value(get_brightness());
@@ -120,11 +127,22 @@ class WfLightDdcaControl : public WfLightControl
 
     static void writevcp(WfLightDdcaControl *control)
     {
+        if (control->info == nullptr)
+        {
+            control->wish_pending = false;
+            return;
+        }
+
         double target = control->brightness_wish;
 
         DDCA_Display_Handle handle;
         DDCA_Status status = ddca_open_display2(control->info->dref, false, &handle);
-        show_err("open display", status);
+        if (status)
+        {
+            show_err("open display", status);
+            control->wish_pending = false;
+            return;
+        }
 
         uint16_t value = (uint16_t)(control->get_max() * target);
         uint8_t sh     = value >> 8;
@@ -146,13 +164,28 @@ class WfLightDdcaControl : public WfLightControl
 
     double get_brightness() override
     {
+        if (info == nullptr)
+        {
+            return 0.0;
+        }
+
         DDCA_Display_Handle handle;
         DDCA_Status status = ddca_open_display2(info->dref, false, &handle);
-        show_err("open display", status);
+        if (status)
+        {
+            show_err("open display", status);
+            return 0.0;
+        }
 
         DDCA_Non_Table_Vcp_Value value;
         status = ddca_get_non_table_vcp_value(handle, VCP_BRIGHTNESS_CODE, &value);
-        show_err("get brightness", status);
+        if (status)
+        {
+            show_err("get brightness", status);
+            ddca_close_display(handle);
+            return 0.0;
+        }
+
         ddca_close_display(handle);
         return (value.sh << 8 | value.sl) / 100.0;
     }
@@ -190,30 +223,37 @@ DdcaSurveillor::~DdcaSurveillor()
 
 void DdcaSurveillor::on_display_change(DDCA_Display_Status_Event event)
 {
-    if (event.event_type == DDCA_EVENT_DISPLAY_CONNECTED)
+    // ddcutil calls this from its own watch thread. All widget bookkeeping
+    // (add_control/rem_control) touches the GTK widget tree and MUST run on
+    // the main thread, otherwise we race with the panel's own callbacks and
+    // segfault (see the gtk4 version's note about ddcutil watcher threads).
+    Glib::signal_idle().connect_once([event] ()
     {
-        auto& controls = DdcaSurveillor::get().ref_to_controls[event.dref];
-        for (auto& widget : DdcaSurveillor::get().widgets)
+        if (event.event_type == DDCA_EVENT_DISPLAY_CONNECTED)
         {
-            auto control = std::make_shared<WfLightDdcaControl>(widget, event.dref);
-            controls.push_back(control);
-            widget->add_control(control);
-        }
-    } else if (event.event_type == DDCA_EVENT_DISPLAY_DISCONNECTED)
-    {
-        auto it = DdcaSurveillor::get().ref_to_controls.find(event.dref);
-        if (it == DdcaSurveillor::get().ref_to_controls.end())
+            auto& controls = DdcaSurveillor::get().ref_to_controls[event.dref];
+            for (auto& widget : DdcaSurveillor::get().widgets)
+            {
+                auto control = std::make_shared<WfLightDdcaControl>(widget, event.dref);
+                controls.push_back(control);
+                widget->add_control(control);
+            }
+        } else if (event.event_type == DDCA_EVENT_DISPLAY_DISCONNECTED)
         {
-            return;
-        }
+            auto it = DdcaSurveillor::get().ref_to_controls.find(event.dref);
+            if (it == DdcaSurveillor::get().ref_to_controls.end())
+            {
+                return;
+            }
 
-        for (auto& control : it->second)
-        {
-            control->get_parent()->rem_control(control.get());
-        }
+            for (auto& control : it->second)
+            {
+                control->get_parent()->rem_control(control.get());
+            }
 
-        DdcaSurveillor::get().ref_to_controls.erase(it);
-    }
+            DdcaSurveillor::get().ref_to_controls.erase(it);
+        }
+    });
 }
 
 void DdcaSurveillor::catch_up_widget(WayfireBacklight *widget)
