@@ -26,8 +26,13 @@ class WfLightControl : public Gtk::Box
 {
   protected:
     WayfireAnimatedScale scale;
-    Gtk::Label label;
+    /* The connector name ("eDP-1", "Type-C", ...) shown as a clickable
+     * button. Mouse-wheel events over this button adjust the brightness of
+     * this control's monitor (see on_name_scroll). */
+    Gtk::Button name_button;
     WayfireBacklight *parent;
+
+    bool on_name_scroll(GdkEventScroll *event);
 
     void update_parent_icon();
 

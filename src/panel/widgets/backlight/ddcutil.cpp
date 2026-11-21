@@ -53,7 +53,7 @@ class WfLightDdcaControl : public WfLightControl,
             connector = "Unknown";
             max = 100;
             scale.set_target_value(0.0);
-            label.set_text(get_name());
+            name_button.set_label(get_name());
             return;
         }
 
@@ -84,7 +84,7 @@ class WfLightDdcaControl : public WfLightControl,
 
         scale.set_target_value(get_brightness());
         update_parent_icon();
-        label.set_text(get_name());
+        name_button.set_label(get_name());
     }
 
     ~WfLightDdcaControl()

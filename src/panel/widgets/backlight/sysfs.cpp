@@ -103,7 +103,7 @@ class WfLightSysfsControl : public WfLightControl
             connector_name = std::filesystem::path(path).filename().string();
         }
 
-        label.set_text(get_name());
+        name_button.set_label(get_name());
     }
 
     std::string get_connector() override

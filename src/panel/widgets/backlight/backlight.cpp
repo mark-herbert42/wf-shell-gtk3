@@ -3,6 +3,8 @@
 #include <memory>
 #include <iostream>
 
+#include <gdk/gdk.h>
+
 #include "backlight.hpp"
 #include "wf-popover.hpp"
 #include "wf-shell-app.hpp"
@@ -28,8 +30,66 @@ WfLightControl::WfLightControl(WayfireBacklight *_parent)
     });
 
     set_orientation(Gtk::Orientation::ORIENTATION_VERTICAL);
-    pack_start(label);
+    name_button.get_style_context()->add_class("light-name-button");
+    /* GTK only delivers event types listed in the widget's event mask; the
+     * scroll mask is not enabled by default (the volume widget does the same). */
+    name_button.set_events(name_button.get_events() | Gdk::SCROLL_MASK | Gdk::SMOOTH_SCROLL_MASK);
+    name_button.signal_scroll_event().connect(
+        sigc::mem_fun(*this, &WfLightControl::on_name_scroll));
+    pack_start(name_button);
     pack_start(scale);
+}
+
+/* Mouse wheel over the monitor-name button changes that monitor's brightness.
+ * GTK delivers scroll events to the widget under the pointer, so this only
+ * fires while the cursor hovers over this control's button. */
+bool WfLightControl::on_name_scroll(GdkEventScroll *event)
+{
+    if (!parent)
+    {
+        return false;
+    }
+
+    double delta = event->delta_y;
+    if (delta == 0)
+    {
+        /* Some devices report discrete steps without deltas. */
+        if (event->direction == GDK_SCROLL_UP)
+        {
+            delta = -1;
+        } else if (event->direction == GDK_SCROLL_DOWN)
+        {
+            delta = 1;
+        }
+    }
+
+    /* The scale is normalized to 0..1; a single wheel notch moves it by
+     * sensitivity/100 (1% per notch with the default sensitivity of 1). */
+    delta *= parent->scroll_sensitivity / 100.0;
+    if (parent->invert_scroll)
+    {
+        delta = -delta;
+    }
+
+    double current = get_scale_target_value();
+    double target  = std::clamp(current - delta, 0.0, 1.0);
+    if (target == current)
+    {
+        return false;
+    }
+
+    set_scale_target_value(target);
+
+    /* set_scale_target_value() only moves the bar; the device is written on
+     * drags via the scale's user-changed callback, so the scroll path must
+     * push the new value to the monitor itself. */
+    set_brightness(target);
+
+    /* Keep the popover open (and its auto-hide timer re-armed) while the
+     * user is scrolling, even for controls that are not the panel's own
+     * display (update_parent_icon ignores those). */
+    parent->check_set_popover_timeout();
+    return true;
 }
 
 WayfireBacklight* WfLightControl::get_parent()
@@ -157,6 +217,7 @@ void WayfireBacklight::init(Gtk::HBox *container)
 
     popover->add(box);
     popover->get_style_context()->add_class("backlight-popover");
+
 
     container->pack_start(*button);
 
