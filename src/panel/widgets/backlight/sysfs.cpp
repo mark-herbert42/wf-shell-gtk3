@@ -417,8 +417,10 @@ void SysfsSurveillor::add_dev(std::filesystem::path path)
             control = std::make_shared<WfLightSysfsControl>(widget, path);
         }
 
-        wd_to_path_controls[wd].second.push_back(control);
-        widget->add_control(control);
+        if (widget->add_control(control))
+        {
+            wd_to_path_controls[wd].second.push_back(control);
+        }
     }
 }
 
@@ -456,8 +458,10 @@ void SysfsSurveillor::catch_up_widget(WayfireBacklight *widget)
             control = std::make_shared<WfLightSysfsControl>(widget, path);
         }
 
-        it.second.second.push_back(control);
-        widget->add_control(control);
+        if (widget->add_control(control))
+        {
+            it.second.second.push_back(control);
+        }
     }
 }
 

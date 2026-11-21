@@ -74,6 +74,15 @@ WayfireAutohidingWindow::WayfireAutohidingWindow(WayfireOutput *output,
 
 WayfireAutohidingWindow::~WayfireAutohidingWindow()
 {
+    // pending timers hold raw `this` references (schedule_hide/schedule_show
+    // and the m_show_uncertain lambda connect to the global Glib timeout
+    // signal). When the window dies before they fire - monitor hotplug or a
+    // switch to a text console destroy the output, and with it the panel -
+    // they would call get_allocated_height() on a destroyed widget.
+    pending_show.disconnect();
+    pending_hide.disconnect();
+    popover_hide.disconnect();
+
     if (this->edge_hotspot)
     {
         zwf_hotspot_v2_destroy(this->edge_hotspot);

@@ -37,9 +37,19 @@ WayfireBacklight* WfLightControl::get_parent()
     return parent;
 }
 
+void WfLightControl::invalidate()
+{
+    parent = nullptr;
+}
+
 void WfLightControl::set_scale_target_value(double brightness, bool popup)
 {
     scale.set_target_value(brightness);
+
+    if (!parent)
+    {
+        return;
+    }
 
     if (popup)
     {
@@ -60,7 +70,7 @@ double WfLightControl::get_scale_target_value()
 
 void WfLightControl::update_parent_icon()
 {
-    if (parent->ctrl_this_display.get() != this)
+    if (!parent || (parent->ctrl_this_display.get() != this))
     {
         return;
     }
@@ -113,6 +123,17 @@ WayfireBacklight::~WayfireBacklight()
 #ifdef HAVE_DDCUTIL
     DdcaSurveillor::get().rem_widget(this);
 #endif
+
+    popover_timeout.disconnect();
+
+    // surveillor callbacks queued on the main thread may still hold shared
+    // pointers to our controls after this widget is destroyed (monitor
+    // hotplug while an inotify/ddcutil event is in flight); detach them so
+    // they cannot reach back into this freed widget.
+    for (auto& control : controls)
+    {
+        control->invalidate();
+    }
 }
 
 void WayfireBacklight::init(Gtk::HBox *container)
@@ -149,8 +170,26 @@ void WayfireBacklight::init(Gtk::HBox *container)
     update_icon();
 }
 
-void WayfireBacklight::add_control(std::shared_ptr<WfLightControl> control)
+bool WayfireBacklight::add_control(std::shared_ptr<WfLightControl> control)
 {
+    // The DRM connector is the stable identity of a monitor: ddcutil can
+    // report the same physical display under different display refs (startup
+    // info-list vs. connection events, sleep/wake, redetect), and a monitor
+    // can even be exposed by both the sysfs and ddcutil surveillors. Never
+    // list the same connector twice, otherwise the user gets duplicated
+    // sliders (e.g. two "Type-C" bars for one monitor).
+    const std::string connector = control->get_connector();
+    if (!connector.empty())
+    {
+        for (auto& existing : controls)
+        {
+            if (existing->get_connector() == connector)
+            {
+                return false;
+            }
+        }
+    }
+
     // every control goes straight into the list. The first one we find is kept
     // as the "primary" control used for the panel icon and mouse-wheel scroll.
     if (!ctrl_this_display)
@@ -165,6 +204,7 @@ void WayfireBacklight::add_control(std::shared_ptr<WfLightControl> control)
 
     update_icon();
     controls.push_back(control);
+    return true;
 }
 
 void WayfireBacklight::rem_control(WfLightControl *control)

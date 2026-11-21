@@ -2,6 +2,7 @@
 #include <glibmm/main.h>
 #include <sys/inotify.h>
 #include <gdk/gdkwayland.h>
+#include <algorithm>
 #include <iostream>
 #include <filesystem>
 #include <memory>
@@ -177,12 +178,22 @@ void WayfireShellApp::on_activate()
         sigc::bind<0>(&handle_css_inotify_event, this),
         inotify_css_fd, Glib::IO_IN | Glib::IO_HUP);
 
-    // Hook up monitor tracking
+    // Hook up monitor tracking. Removals are handled immediately; additions
+    // go through the debounced full-list resync (see output_list_updated),
+    // so panels are only (re)created after the compositor's monitor churn
+    // has settled into a usable state.
     auto display = Gdk::Display::get_default();
     display->signal_monitor_added().connect_notify(
-        [=] (const GMonitor& monitor) { this->add_output(monitor); });
+        [=] (const GMonitor& monitor)
+    {
+        this->output_list_updated();
+    });
     display->signal_monitor_removed().connect_notify(
-        [=] (const GMonitor& monitor) { this->rem_output(monitor); });
+        [=] (const GMonitor& monitor)
+    {
+        this->rem_output(monitor);
+        this->output_list_updated();
+    });
 
     // initial monitors
     int num_monitors = display->get_n_monitors();
@@ -192,22 +203,157 @@ void WayfireShellApp::on_activate()
     }
 }
 
-void WayfireShellApp::add_output(GMonitor monitor)
+/* GDK3 adaptation of upstream gtk4's sanity_check_outputs(): a freshly
+ * (re)created output may not have settled yet - upstream checks for the
+ * connector name (not available in GDK 3.24), here we require that every
+ * monitor already reports valid geometry before we signal it to the apps. */
+bool WayfireShellApp::sanity_check_outputs()
 {
-    monitors.push_back(
-        std::make_unique<WayfireOutput>(monitor, this->wf_shell_manager));
-    handle_new_output(monitors.back().get());
+    auto display = Gdk::Display::get_default();
+
+    for (int i = 0; i < display->get_n_monitors(); i++)
+    {
+        Gdk::Rectangle geom;
+        display->get_monitor(i)->get_geometry(geom);
+        if ((geom.get_width() <= 0) || (geom.get_height() <= 0))
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
-void WayfireShellApp::rem_output(GMonitor monitor)
+/* Backport of upstream gtk4 commit 4065566 ("shell: debounce monitor
+ * list changes until it settles in a usable state. Fixes crashes for
+ * hotplug and tty switch"): react to monitor events by re-syncing the
+ * whole list once it settles, instead of creating/destroying panels
+ * synchronously inside GDK's wayland message dispatch.
+ *
+ * On a tty switch (or a quick plug/unplug) wayfire tears down and
+ * recreates every output back to back. Building a panel in the middle of
+ * that burst talks to compositor objects that are already gone (zwf_output_v2
+ * and its hotspots), and the compositor kills us with a protocol error
+ * ("Error reading events from display: Invalid argument"). */
+void WayfireShellApp::output_list_updated()
 {
-    auto it = std::remove_if(monitors.begin(), monitors.end(),
+    // A panel's show_all() does a synchronous wayland roundtrip (inside
+    // gtk-layer-shell), which dispatches queued monitor events. Those
+    // re-entrant calls must not recurse into the sync while a panel is
+    // being created or destroyed; mark that another pass is needed.
+    if (syncing_outputs)
+    {
+        recheck_outputs = true;
+        return;
+    }
+
+    debounce_monitor_hotplug.disconnect();
+
+    if (!sanity_check_outputs())
+    {
+        // The list is still in flux; retry once it settles again.
+        debounce_monitor_hotplug = Glib::signal_idle().connect([this] ()
+        {
+            output_list_updated();
+            return false;
+        });
+        return;
+    }
+
+    syncing_outputs = true;
+
+    auto display = Gdk::Display::get_default();
+
+    // Drop outputs that GDK already removed. Their wl_output can be
+    // destroyed while the roundtrip of a panel we are creating is in
+    // flight, i.e. between the monitor_added and monitor_removed events
+    // being processed; reconcile here instead of trusting the event
+    // order.
+    for (auto it = monitors.begin(); it != monitors.end();)
+    {
+        bool present = false;
+        for (int i = 0; i < display->get_n_monitors(); i++)
+        {
+            if (display->get_monitor(i) == it->get()->monitor)
+            {
+                present = true;
+                break;
+            }
+        }
+
+        if (!present)
+        {
+            handle_output_removed(it->get());
+            it = monitors.erase(it);
+            m_monitor_list_changed.emit();
+        } else
+        {
+            ++it;
+        }
+    }
+
+    // Create whatever is missing (add_output() is idempotent, so this
+    // never duplicates a panel).
+    for (int i = 0; i < display->get_n_monitors(); i++)
+    {
+        add_output(display->get_monitor(i));
+    }
+
+    syncing_outputs = false;
+
+    if (recheck_outputs)
+    {
+        recheck_outputs = false;
+        output_list_updated();
+    }
+}
+
+void WayfireShellApp::add_output(GMonitor monitor)
+{
+    auto it = std::find_if(monitors.begin(), monitors.end(),
         [monitor] (auto& output) { return output->monitor == monitor; });
 
     if (it != monitors.end())
     {
-        handle_output_removed(it->get());
-        monitors.erase(it, monitors.end());
+        // We already have an entry for this output
+        return;
+    }
+
+    monitors.push_back(
+        std::make_unique<WayfireOutput>(monitor, this->wf_shell_manager));
+    handle_new_output(monitors.back().get());
+    m_monitor_list_changed.emit();
+}
+
+void WayfireShellApp::rem_output(GMonitor monitor)
+{
+    // Re-entrant removal during a sync pass: GDK dispatches queued
+    // wl_output.destroy messages inside the roundtrip of a panel that is
+    // still being created. Destroying that panel (and its widgets)
+    // mid-creation crashes; defer to the next reconcile pass instead.
+    if (syncing_outputs)
+    {
+        recheck_outputs = true;
+        return;
+    }
+
+    auto it = std::find_if(monitors.begin(), monitors.end(),
+        [monitor] (auto& output) { return output->monitor == monitor; });
+
+    if (it != monitors.end())
+    {
+        // NOTE: do not use std::remove_if here! With more than one monitor,
+        // remove_if move-assigns the surviving unique_ptrs over the removed
+        // one, which *destroys* the removed WayfireOutput before the panel
+        // is notified, and leaves `it` pointing to a moved-from (null)
+        // unique_ptr. handle_output_removed() then got nullptr, the panel of
+        // the removed output was never destroyed, and it kept using the freed
+        // WayfireOutput (crash in zwf_output_v2_create_hotspot on console
+        // switch-back). Always tear the panel down before the output.
+        WayfireOutput *removed = it->get();
+        handle_output_removed(removed);
+        monitors.erase(it);
+        m_monitor_list_changed.emit();
     }
 }
 
@@ -232,7 +378,9 @@ WayfireShellApp::WayfireShellApp(int argc, char **argv)
 }
 
 WayfireShellApp::~WayfireShellApp()
-{}
+{
+    debounce_monitor_hotplug.disconnect();
+}
 
 std::unique_ptr<WayfireShellApp> WayfireShellApp::instance;
 WayfireShellApp& WayfireShellApp::get()
@@ -273,4 +421,9 @@ WayfireOutput::~WayfireOutput()
 sigc::signal<void()> WayfireOutput::toggle_menu_signal()
 {
     return m_toggle_menu_signal;
+}
+
+sigc::signal<void()> WayfireShellApp::signal_monitor_list_changed()
+{
+    return m_monitor_list_changed;
 }

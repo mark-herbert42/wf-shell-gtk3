@@ -40,6 +40,12 @@ class WfLightControl : public Gtk::Box
     virtual std::string get_name() = 0;
     WayfireBacklight *get_parent();
 
+    // Detach from the parent widget without destroying the control itself:
+    // callbacks queued on the main thread may still hold shared_ptrs to us
+    // after the widget (and our parent) are gone; a detached control turns
+    // into a harmless no-op until those references die.
+    void invalidate();
+
     void set_scale_target_value(double value, bool popup = true);
     double get_scale_target_value();
     // a double from 0 to 1 for min to max
@@ -111,7 +117,16 @@ class DdcaSurveillor : public LightManager
     DdcaSurveillor();
     void catch_up_widget(WayfireBacklight *widget);
     void strip_widget(WayfireBacklight *widget);
-    static void on_display_change(DDCA_Display_Status_Event event);
+    void schedule_rescan();
+    void rescan_mccs_monitors();
+
+    // coalescing flag for schedule_rescan()
+    bool rescan_pending = false;
+
+    // GDK monitor-list changes are our replacement for ddcutil's watcher
+    // threads, which race with main-thread API calls and segfault on
+    // monitor disconnect (same reason the gtk4 version dropped them).
+    sigc::connection mon_list_conn;
 
     static inline std::unique_ptr<DdcaSurveillor> instance;
 
@@ -144,7 +159,11 @@ class WayfireBacklight : public WayfireWidget
     void check_set_popover_timeout();
     void cancel_popover_timeout();
 
-    void add_control(std::shared_ptr<WfLightControl> control);
+    // Returns false if the control was rejected because another control for
+    // the same connector is already present (ddcutil can report one monitor
+    // under several display refs). Callers must only keep controls they were
+    // told to keep.
+    bool add_control(std::shared_ptr<WfLightControl> control);
     void rem_control(WfLightControl *control);
 
     void update_icon();

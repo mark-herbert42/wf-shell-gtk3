@@ -14,6 +14,10 @@
 
 class WayfireToplevel;
 
+/* Liveness token for the global registry listener (defined in
+ * window-list.cpp). */
+struct registry_handle_t;
+
 class WayfireWindowListBox : public Gtk::HBox
 {
     Gtk::Widget *top_widget = nullptr;
@@ -95,6 +99,20 @@ class WayfireWindowList : public WayfireWidget
     WayfireWindowList(WayfireOutput *output);
     virtual ~WayfireWindowList();
 
+    /* Toplevels whose xfce bridge handle creation is deferred until the
+     * current batch of compositor messages has been fully processed: the
+     * compositor can only report a window's workspace once the client has
+     * received its ext_workspace_handle resources, which are sent in the
+     * same batch as the toplevels themselves. */
+    std::vector<zwlr_foreign_toplevel_handle_v1*> pending_xfce;
+    sigc::connection pending_xfce_conn;
+    void flush_pending_xfce();
+
+    /* Heap liveness token for the global registry listener (see
+     * window-list.cpp). It is leaked on purpose; the destructor only marks
+     * it dead so queued dispatches stop touching this instance. */
+    struct registry_handle_t *registry_token = nullptr;
+
     void handle_toplevel_manager(zwlr_foreign_toplevel_manager_v1 *manager);
     void handle_toplevel_closed(zwlr_foreign_toplevel_handle_v1 *handle);
     void handle_new_toplevel(zwlr_foreign_toplevel_handle_v1 *handle);
@@ -122,6 +140,8 @@ class WayfireWindowList : public WayfireWidget
 
     /** @return true if a toplevel on @ws should be shown in this list */
     bool on_current_workspace(ext_workspace_handle_v1 *ws);
+    /** @return true if @ws belongs to the workspace group of this output */
+    bool is_ws_on_my_output(ext_workspace_handle_v1 *ws);
     /** Re-evaluate the visibility of every toplevel button */
     void refresh_visibility();
 

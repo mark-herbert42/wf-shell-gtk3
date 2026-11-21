@@ -1,11 +1,17 @@
 #include <iostream>
 #include <algorithm>
+#include <set>
 #include <glibmm.h>
 #include <gdk/gdkwayland.h>
 
 #include "toplevel.hpp"
 #include "window-list.hpp"
 #include "panel.hpp"
+
+/* WayfireWindowList instances that are still alive (see toplevel.hpp).
+ * Protocol listeners dispatch through this list instead of holding raw
+ * pointers to instances that may already be destroyed. */
+std::vector<WayfireWindowList*> live_window_lists;
 
 WayfireWindowListBox::WayfireWindowListBox() : Gtk::HBox()
 {}
@@ -129,11 +135,21 @@ Gtk::Widget*WayfireWindowListBox::get_widget_at(int x)
 
 #define DEFAULT_SIZE_PC 0.1
 
-static void handle_manager_toplevel(void *data, zwlr_foreign_toplevel_manager_v1 *manager,
+/* The manager proxies are per-instance (re-binding the registry interface
+ * creates a new proxy), but their events are dispatched through the single
+ * proxy that libwayland maps the shared object id to. Routing by proxy
+ * identity makes sure a compositor replay (triggered by one instance's
+ * re-bind) is delivered only to the instance that owns the proxy. */
+static void handle_manager_toplevel(void*, zwlr_foreign_toplevel_manager_v1 *manager,
     zwlr_foreign_toplevel_handle_v1 *toplevel)
 {
-    WayfireWindowList *window_list = (WayfireWindowList*)data;
-    window_list->handle_new_toplevel(toplevel);
+    for (auto *window_list : live_window_lists)
+    {
+        if (window_list->manager == manager)
+        {
+            window_list->handle_new_toplevel(toplevel);
+        }
+    }
 }
 
 static void handle_manager_finished(void *data, zwlr_foreign_toplevel_manager_v1 *manager)
@@ -154,22 +170,57 @@ zwlr_foreign_toplevel_manager_v1_listener toplevel_manager_v1_impl = {
  * connected (one window-list, hence one binding, per output). */
 static std::map<ext_workspace_handle_v1*, std::string> ws_names;
 
-static void handle_extws_handle_state(void *data, ext_workspace_handle_v1 *ws, uint32_t state)
+/* The ext-workspace manager/group/handle proxies are global compositor
+ * objects shared by all window-lists (re-binding the registry interface
+ * reuses the same object id, so the proxies must never be destroyed).
+ * Their listeners therefore do not reference an instance; events are routed
+ * to the live window-lists that actually track the object. */
+static bool tracks_ws(WayfireWindowList *wl, ext_workspace_handle_v1 *ws)
 {
-    static_cast<WayfireWindowList*>(data)->handle_workspace_state(ws, state);
+    return std::find(wl->ws_handles.begin(), wl->ws_handles.end(), ws) !=
+        wl->ws_handles.end();
 }
 
-static void handle_extws_handle_removed(void *data, ext_workspace_handle_v1 *ws)
+static bool tracks_group(WayfireWindowList *wl, ext_workspace_group_handle_v1 *group)
 {
-    static_cast<WayfireWindowList*>(data)->handle_workspace_removed(ws);
+    return std::find(wl->ws_groups.begin(), wl->ws_groups.end(), group) !=
+        wl->ws_groups.end();
+}
+
+static void handle_extws_handle_state(void*, ext_workspace_handle_v1 *ws, uint32_t state)
+{
+    for (auto *wl : live_window_lists)
+    {
+        if (tracks_ws(wl, ws))
+        {
+            wl->handle_workspace_state(ws, state);
+        }
+    }
+}
+
+static void handle_extws_handle_removed(void*, ext_workspace_handle_v1 *ws)
+{
+    for (auto *wl : live_window_lists)
+    {
+        if (tracks_ws(wl, ws))
+        {
+            wl->handle_workspace_removed(ws);
+        }
+    }
 }
 
 static struct ext_workspace_handle_v1_listener extws_handle_impl = {
     .id           = [] (void*, ext_workspace_handle_v1*, const char*) {},
-    .name         = [] (void *data, ext_workspace_handle_v1 *ws, const char *name)
+    .name         = [] (void*, ext_workspace_handle_v1 *ws, const char *name)
     {
         ws_names[ws] = name ? name : "";
-        static_cast<WayfireWindowList*>(data)->recompute_current_workspace();
+        for (auto *wl : live_window_lists)
+        {
+            if (tracks_ws(wl, ws))
+            {
+                wl->recompute_current_workspace();
+            }
+        }
     },
     .coordinates  = [] (void*, ext_workspace_handle_v1*, wl_array*) {},
     .state        = handle_extws_handle_state,
@@ -179,48 +230,95 @@ static struct ext_workspace_handle_v1_listener extws_handle_impl = {
 
 static const struct ext_workspace_group_handle_v1_listener extws_group_impl = {
     .capabilities    = [] (void*, ext_workspace_group_handle_v1*, uint32_t) {},
-    .output_enter    = [] (void *data, ext_workspace_group_handle_v1 *group,
+    .output_enter    = [] (void*, ext_workspace_group_handle_v1 *group,
                            wl_output *output)
     {
-        static_cast<WayfireWindowList*>(data)->handle_group_output_enter(group, output);
+        for (auto *wl : live_window_lists)
+        {
+            if (tracks_group(wl, group))
+            {
+                wl->handle_group_output_enter(group, output);
+            }
+        }
     },
-    .output_leave    = [] (void *data, ext_workspace_group_handle_v1 *group,
+    .output_leave    = [] (void*, ext_workspace_group_handle_v1 *group,
                            wl_output *output)
     {
-        static_cast<WayfireWindowList*>(data)->handle_group_output_leave(group, output);
+        for (auto *wl : live_window_lists)
+        {
+            if (tracks_group(wl, group))
+            {
+                wl->handle_group_output_leave(group, output);
+            }
+        }
     },
-    .workspace_enter = [] (void *data, ext_workspace_group_handle_v1 *group,
+    .workspace_enter = [] (void*, ext_workspace_group_handle_v1 *group,
                            ext_workspace_handle_v1 *ws)
     {
-        static_cast<WayfireWindowList*>(data)->handle_group_workspace_enter(group, ws);
+        for (auto *wl : live_window_lists)
+        {
+            if (tracks_group(wl, group))
+            {
+                wl->handle_group_workspace_enter(group, ws);
+            }
+        }
     },
-    .workspace_leave = [] (void *data, ext_workspace_group_handle_v1 *group,
+    .workspace_leave = [] (void*, ext_workspace_group_handle_v1 *group,
                            ext_workspace_handle_v1 *ws)
     {
-        static_cast<WayfireWindowList*>(data)->handle_group_workspace_leave(group, ws);
+        for (auto *wl : live_window_lists)
+        {
+            if (tracks_group(wl, group))
+            {
+                wl->handle_group_workspace_leave(group, ws);
+            }
+        }
     },
-    .removed         = [] (void *data, ext_workspace_group_handle_v1 *group)
+    .removed         = [] (void*, ext_workspace_group_handle_v1 *group)
     {
-        static_cast<WayfireWindowList*>(data)->handle_group_removed(group);
+        for (auto *wl : live_window_lists)
+        {
+            if (tracks_group(wl, group))
+            {
+                wl->handle_group_removed(group);
+            }
+        }
     },
 };
 
-static void handle_extws_workspace_group(void *data, ext_workspace_manager_v1*,
+static void handle_extws_workspace_group(void*, ext_workspace_manager_v1 *manager,
     ext_workspace_group_handle_v1 *group)
 {
-    ext_workspace_group_handle_v1_add_listener(group, &extws_group_impl, data);
-    static_cast<WayfireWindowList*>(data)->handle_workspace_group(group);
+    for (auto *wl : live_window_lists)
+    {
+        if (wl->ws_manager == manager)
+        {
+            wl->handle_workspace_group(group);
+        }
+    }
 }
 
-static void handle_extws_workspace(void *data, ext_workspace_manager_v1*,
+static void handle_extws_workspace(void*, ext_workspace_manager_v1 *manager,
     ext_workspace_handle_v1 *ws)
 {
-    static_cast<WayfireWindowList*>(data)->handle_workspace_created(ws);
+    for (auto *wl : live_window_lists)
+    {
+        if (wl->ws_manager == manager)
+        {
+            wl->handle_workspace_created(ws);
+        }
+    }
 }
 
-static void handle_extws_done(void *data, ext_workspace_manager_v1*)
+static void handle_extws_done(void*, ext_workspace_manager_v1 *manager)
 {
-    static_cast<WayfireWindowList*>(data)->handle_workspace_done();
+    for (auto *wl : live_window_lists)
+    {
+        if (wl->ws_manager == manager)
+        {
+            wl->handle_workspace_done();
+        }
+    }
 }
 
 static void handle_extws_finished(void*, ext_workspace_manager_v1*)
@@ -233,10 +331,34 @@ static struct ext_workspace_manager_v1_listener extws_manager_impl = {
     .finished        = handle_extws_finished,
 };
 
+/* The registry listener must be added by EVERY window-list instance:
+ * libwayland replays the cached registry offers to each newly added listener,
+ * which is what triggers the re-bind that makes the compositor replay the
+ * already existing toplevels/workspaces to this client. Without a fresh
+ * listener, a window-list created after a monitor switch would never learn
+ * about the windows that were open before.
+ *
+ * There is no wl_registry_remove_listener, so the listener data is a heap
+ * liveness token: the destructor marks it dead and callbacks never touch the
+ * (possibly freed) instance afterwards. The token is intentionally leaked
+ * (a few bytes per window-list creation) to avoid use-after-free from
+ * dispatches that were already in flight when the instance died. */
+struct registry_handle_t
+{
+    WayfireWindowList *self;
+    bool alive = true;
+};
+
 static void registry_add_object(void *data, wl_registry *registry, uint32_t name,
     const char *interface, uint32_t version)
 {
-    WayfireWindowList *window_list = (WayfireWindowList*)data;
+    auto *handle = static_cast<registry_handle_t*>(data);
+    if (!handle || !handle->alive)
+    {
+        return;
+    }
+
+    WayfireWindowList *window_list = handle->self;
     if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0)
     {
         auto zwlr_toplevel_manager = (zwlr_foreign_toplevel_manager_v1*)
@@ -276,7 +398,11 @@ void WayfireWindowList::init(Gtk::HBox *container)
     auto display     = gdk_wayland_display_get_wl_display(gdk_display);
 
     wl_registry *registry = wl_display_get_registry(display);
-    wl_registry_add_listener(registry, &registry_listener, this);
+    live_window_lists.push_back(this);
+
+    registry_token = new registry_handle_t{this, true};
+    wl_registry_add_listener(registry, &registry_listener, registry_token);
+
     wl_display_roundtrip(display);
 
     if (!this->manager)
@@ -284,6 +410,9 @@ void WayfireWindowList::init(Gtk::HBox *container)
         std::cerr << "Compositor doesn't support" <<
             " wlr-foreign-toplevel-management." <<
             "The window-list widget will not be initialized." << std::endl;
+        live_window_lists.erase(
+            std::remove(live_window_lists.begin(), live_window_lists.end(), this),
+            live_window_lists.end());
         wl_registry_destroy(registry);
         return;
     }
@@ -291,8 +420,6 @@ void WayfireWindowList::init(Gtk::HBox *container)
     scrolled_window.get_style_context()->add_class("window-list");
 
     wl_registry_destroy(registry);
-    zwlr_foreign_toplevel_manager_v1_add_listener(manager,
-        &toplevel_manager_v1_impl, this);
 
     scrolled_window.signal_draw().connect_notify(
         sigc::mem_fun(this, &WayfireWindowList::on_draw));
@@ -358,13 +485,31 @@ void WayfireWindowList::add_output(WayfireOutput *output)
 
 void WayfireWindowList::handle_toplevel_manager(zwlr_foreign_toplevel_manager_v1 *manager)
 {
+    if (this->manager == manager)
+    {
+        return;
+    }
+
     this->manager = manager;
+
+    /* The listener must be added here and not after the initial roundtrip:
+     * the compositor replays the existing toplevels right after processing
+     * the bind request, i.e. still inside the same roundtrip, so a listener
+     * added later would miss the whole replay (empty list after a monitor
+     * switch). */
+    zwlr_foreign_toplevel_manager_v1_add_listener(manager,
+        &toplevel_manager_v1_impl, nullptr);
 }
 
 void WayfireWindowList::handle_ws_manager(ext_workspace_manager_v1 *manager)
 {
+    if (this->ws_manager == manager)
+    {
+        return;
+    }
+
     this->ws_manager = manager;
-    ext_workspace_manager_v1_add_listener(manager, &extws_manager_impl, this);
+    ext_workspace_manager_v1_add_listener(manager, &extws_manager_impl, nullptr);
 }
 
 void WayfireWindowList::handle_xfce_manager(
@@ -375,8 +520,18 @@ void WayfireWindowList::handle_xfce_manager(
 
 void WayfireWindowList::handle_workspace_created(ext_workspace_handle_v1 *ws)
 {
-    ws_handles.push_back(ws);
-    ext_workspace_handle_v1_add_listener(ws, &extws_handle_impl, this);
+    /* The ws proxy is shared by all live window-lists and never destroyed,
+     * so its listener is registered once and routed statically. */
+    static std::set<ext_workspace_handle_v1*> listened_ws;
+    if (listened_ws.insert(ws).second)
+    {
+        ext_workspace_handle_v1_add_listener(ws, &extws_handle_impl, nullptr);
+    }
+
+    if (std::find(ws_handles.begin(), ws_handles.end(), ws) == ws_handles.end())
+    {
+        ws_handles.push_back(ws);
+    }
 }
 
 void WayfireWindowList::handle_workspace_state(ext_workspace_handle_v1 *ws,
@@ -404,7 +559,8 @@ void WayfireWindowList::handle_workspace_removed(ext_workspace_handle_v1 *ws)
     }
 
     ws_names.erase(ws);
-    ext_workspace_handle_v1_destroy(ws);
+    /* Do NOT destroy ws: the proxy may be shared with other live
+     * window-lists; a destroy would kill their objects (see dtor). */
     recompute_current_workspace();
     refresh_visibility();
 }
@@ -417,7 +573,18 @@ void WayfireWindowList::handle_workspace_done()
 
 void WayfireWindowList::handle_workspace_group(ext_workspace_group_handle_v1 *group)
 {
-    ws_groups.push_back(group);
+    /* The group proxy is shared by all live window-lists and never
+     * destroyed, so its listener is registered once and routed statically. */
+    static std::set<ext_workspace_group_handle_v1*> listened_groups;
+    if (listened_groups.insert(group).second)
+    {
+        ext_workspace_group_handle_v1_add_listener(group, &extws_group_impl, nullptr);
+    }
+
+    if (std::find(ws_groups.begin(), ws_groups.end(), group) == ws_groups.end())
+    {
+        ws_groups.push_back(group);
+    }
 }
 
 void WayfireWindowList::handle_group_output_enter(ext_workspace_group_handle_v1 *group,
@@ -425,6 +592,7 @@ void WayfireWindowList::handle_group_output_enter(ext_workspace_group_handle_v1 
 {
     ws_group_output[group] = output;
     recompute_current_workspace();
+    refresh_visibility();
 }
 
 void WayfireWindowList::handle_group_output_leave(ext_workspace_group_handle_v1 *group,
@@ -435,6 +603,7 @@ void WayfireWindowList::handle_group_output_leave(ext_workspace_group_handle_v1 
     {
         ws_group_output.erase(it);
         recompute_current_workspace();
+        refresh_visibility();
     }
 }
 
@@ -448,6 +617,7 @@ void WayfireWindowList::handle_group_workspace_enter(ext_workspace_group_handle_
     }
 
     recompute_current_workspace();
+    refresh_visibility();
 }
 
 void WayfireWindowList::handle_group_workspace_leave(ext_workspace_group_handle_v1 *group,
@@ -461,6 +631,7 @@ void WayfireWindowList::handle_group_workspace_leave(ext_workspace_group_handle_
     }
 
     recompute_current_workspace();
+    refresh_visibility();
 }
 
 void WayfireWindowList::handle_group_removed(ext_workspace_group_handle_v1 *group)
@@ -470,7 +641,8 @@ void WayfireWindowList::handle_group_removed(ext_workspace_group_handle_v1 *grou
     ws_group_output.erase(group);
     ws_group_workspaces.erase(group);
     recompute_current_workspace();
-    ext_workspace_group_handle_v1_destroy(group);
+    /* Do NOT destroy group: the proxy may be shared with other live
+     * window-lists; a destroy would kill their objects (see dtor). */
 }
 
 /* The active workspace is tracked per output: each output has its own workspace
@@ -543,6 +715,35 @@ bool WayfireWindowList::on_current_workspace(ext_workspace_handle_v1 *ws)
     return (it != ws_names.end()) && (it->second == current_workspace_name);
 }
 
+/* Workspaces belong to exactly one workspace group, and a group to exactly
+ * one output (via output_enter). This allows the window-list to know on which
+ * output a window is, even when the compositor did not replay the toplevel
+ * output_enter events (e.g. after a monitor switch re-bind). */
+bool WayfireWindowList::is_ws_on_my_output(ext_workspace_handle_v1 *ws)
+{
+    if (!ws)
+    {
+        return false;
+    }
+
+    for (auto& entry : ws_group_workspaces)
+    {
+        auto oit = ws_group_output.find(entry.first);
+        if ((oit == ws_group_output.end()) || (oit->second != output->wo))
+        {
+            continue;
+        }
+
+        if (std::find(entry.second.begin(), entry.second.end(), ws) !=
+            entry.second.end())
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void WayfireWindowList::refresh_visibility()
 {
     for (auto& toplevel : toplevels)
@@ -556,9 +757,40 @@ void WayfireWindowList::refresh_visibility()
 
 void WayfireWindowList::handle_new_toplevel(zwlr_foreign_toplevel_handle_v1 *handle)
 {
-    toplevels[handle] = std::unique_ptr<WayfireToplevel>(new WayfireToplevel(this, handle));
-    /* The size will be updated in the next on_draw() if needed */
-    toplevels[handle]->set_width(get_default_button_width());
+    if (!toplevels.count(handle))
+    {
+        toplevels[handle] = std::unique_ptr<WayfireToplevel>(
+            new WayfireToplevel(this, handle, /*defer_xfce_bridge=*/true));
+        /* The size will be updated in the next on_draw() if needed */
+        toplevels[handle]->set_width(get_default_button_width());
+    }
+
+    pending_xfce.push_back(handle);
+    if (!pending_xfce_conn.connected())
+    {
+        /* Create the xfce bridge handles once the current batch of
+         * compositor messages has been fully processed (see pending_xfce). */
+        pending_xfce_conn = Glib::signal_idle().connect([this] ()
+        {
+            flush_pending_xfce();
+            return false;
+        });
+    }
+}
+
+void WayfireWindowList::flush_pending_xfce()
+{
+    auto handles = std::move(pending_xfce);
+    pending_xfce.clear();
+
+    for (auto *handle : handles)
+    {
+        auto it = toplevels.find(handle);
+        if (it != toplevels.end())
+        {
+            it->second->init_xfce_bridge();
+        }
+    }
 }
 
 void WayfireWindowList::handle_toplevel_closed(zwlr_foreign_toplevel_handle_v1 *handle)
@@ -581,31 +813,24 @@ WayfireWindowList::WayfireWindowList(WayfireOutput *output)
 
 WayfireWindowList::~WayfireWindowList()
 {
-    /* The ext-workspace handle/group listeners were registered with this as
-     * their data. When an output is disconnected the compositor may still have
-     * workspace events queued (e.g. a state change during teardown); if the
-     * objects outlive this window-list those events call back into freed memory
-     * (crash in ws_states[ws]). Destroying the client objects here releases
-     * their ids, so any queued events are dropped instead of dispatched. */
-    for (auto *ws : ws_handles)
+    live_window_lists.erase(
+        std::remove(live_window_lists.begin(), live_window_lists.end(), this),
+        live_window_lists.end());
+
+    /* Stop the (unremovable) registry listener from touching this instance.
+     * The token itself is leaked on purpose (see registry_handle_t). */
+    if (registry_token)
     {
-        ext_workspace_handle_v1_destroy(ws);
+        registry_token->alive = false;
+        registry_token = nullptr;
     }
 
-    for (auto *group : ws_groups)
-    {
-        ext_workspace_group_handle_v1_destroy(group);
-    }
-
-    if (xfce_manager)
-    {
-        xfce_foreign_toplevel_manager_private_v1_destroy(xfce_manager);
-    }
-
-    if (ws_manager)
-    {
-        ext_workspace_manager_v1_destroy(ws_manager);
-    }
-
-    zwlr_foreign_toplevel_manager_v1_destroy(manager);
+    /* Nothing protocol-related is destroyed here. The manager, group,
+     * workspace and toplevel proxies are global compositor objects whose
+     * client proxies share a single object id per interface offer; sending a
+     * destroy from one window-list would kill the objects of every other
+     * window-list (including a panel just re-created for the same output)
+     * and make the compositor close our wayland connection. Since no
+     * listener references this instance anymore (all listeners are routed
+     * through live_window_lists), any queued events are simply dropped. */
 }

@@ -6,6 +6,9 @@
 #include <gtkmm/gesturedrag.h>
 #include <giomm/desktopappinfo.h>
 #include <iostream>
+#include <functional>
+#include <set>
+#include <algorithm>
 
 #include <gdkmm/seat.h>
 #include <gdk/gdkwayland.h>
@@ -59,19 +62,23 @@ class WayfireToplevel::impl
 
     impl(WayfireWindowList *window_list, zwlr_foreign_toplevel_handle_v1 *handle)
     {
+        this->window_list = window_list;
         this->handle = handle;
         this->parent = nullptr;
-        zwlr_foreign_toplevel_handle_v1_add_listener(handle,
-            &toplevel_handle_v1_impl, this);
 
-        if (window_list && window_list->xfce_manager)
+        /* The handle proxy may be shared by several window-lists (one per
+         * output), and it is never destroyed (see ~WayfireToplevel::impl),
+         * so the listener is registered once per proxy and dispatches
+         * statically through live_window_lists. */
+        static std::set<zwlr_foreign_toplevel_handle_v1*> listened_handles;
+        if (listened_handles.insert(handle).second)
         {
-            xfce_handle =
-                xfce_foreign_toplevel_manager_private_v1_get_xfce_foreign_toplevel_handle(
-                window_list->xfce_manager, handle);
-            xfce_foreign_toplevel_handle_v1_add_listener(xfce_handle,
-                &xfce_handle_v1_impl, this);
+            zwlr_foreign_toplevel_handle_v1_add_listener(handle,
+                &toplevel_handle_v1_impl, nullptr);
         }
+
+        /* The xfce bridge is created by WayfireToplevel's constructor, not
+         * here, because it may need to be deferred (see init_xfce_bridge). */
 
         button.get_style_context()->add_class("window-button");
         button_contents.add(image);
@@ -488,6 +495,25 @@ class WayfireToplevel::impl
     }
 
     /**
+     * Create the xfce bridge handle. Deferred to after the initial registry
+     * roundtrip (see WayfireToplevel::init_xfce_bridge) so that the
+     * compositor can already report the window's current workspace.
+     */
+    void init_xfce_bridge()
+    {
+        if (xfce_handle || !window_list || !window_list->xfce_manager)
+        {
+            return;
+        }
+
+        xfce_handle =
+            xfce_foreign_toplevel_manager_private_v1_get_xfce_foreign_toplevel_handle(
+            window_list->xfce_manager, handle);
+        xfce_foreign_toplevel_handle_v1_add_listener(xfce_handle,
+            &xfce_handle_v1_impl, this);
+    }
+
+    /**
      * Add or remove the button according to the current visibility rules:
      * the toplevel must be on our output, must not have a parent (children are
      * hidden) and, if the option is enabled, must be on the active workspace.
@@ -495,7 +521,15 @@ class WayfireToplevel::impl
     void update_visibility()
     {
         auto& container = window_list->box;
-        bool show = output_present && !parent &&
+        /* The compositor does not replay output_enter events for existing
+         * windows when a window-list re-binds the toplevel manager (e.g.
+         * after a monitor switch), so for those windows output_present can
+         * never become true. The xfce bridge does report the workspace of
+         * every window, and workspaces belong to exactly one output, which
+         * gives us the same information. */
+        bool on_output = output_present ||
+            window_list->is_ws_on_my_output(current_ws);
+        bool show = on_output && !parent &&
             window_list->on_current_workspace(current_ws);
         bool present = (button.get_parent() != nullptr);
 
@@ -573,13 +607,18 @@ class WayfireToplevel::impl
             m_drag_timeout.disconnect();
         }
 
+        /* The xfce handle proxy is created (and owned) by this toplevel
+         * alone, so it is safe to destroy. The zwlr toplevel handle proxy
+         * however is shared with every other live window-list and must NOT
+         * be destroyed: a destroy would kill the other window-lists' view
+         * of the same window and make the compositor close our connection.
+         * Its listener is routed statically via live_window_lists, so it is
+         * harmless to keep the proxy alive until process exit. */
         if (xfce_handle)
         {
             xfce_foreign_toplevel_handle_v1_destroy(xfce_handle);
             xfce_handle = nullptr;
         }
-
-        zwlr_foreign_toplevel_handle_v1_destroy(handle);
     }
 
     void handle_output_enter(wl_output *output)
@@ -605,9 +644,24 @@ class WayfireToplevel::impl
 
 
 WayfireToplevel::WayfireToplevel(WayfireWindowList *window_list,
-    zwlr_foreign_toplevel_handle_v1 *handle) :
+    zwlr_foreign_toplevel_handle_v1 *handle, bool defer_xfce_bridge) :
     pimpl(new WayfireToplevel::impl(window_list, handle))
-{}
+{
+    if (defer_xfce_bridge)
+    {
+        /* The xfce bridge handle is created later, once the initial
+         * registry roundtrip has delivered the ext-workspace resources
+         * (see WayfireWindowList::init). */
+        return;
+    }
+
+    pimpl->init_xfce_bridge();
+}
+
+void WayfireToplevel::init_xfce_bridge()
+{
+    pimpl->init_xfce_bridge();
+}
 
 void WayfireToplevel::set_width(int pixels)
 {
@@ -644,31 +698,92 @@ void WayfireToplevel::set_workspace(ext_workspace_handle_v1 *ws)
     pimpl->set_workspace(ws);
 }
 
+ext_workspace_handle_v1*WayfireToplevel::get_workspace()
+{
+    return pimpl->get_workspace();
+}
+
+void WayfireToplevel::set_title(std::string title)
+{
+    pimpl->set_title(title);
+}
+
+void WayfireToplevel::set_app_id(std::string app_id)
+{
+    pimpl->set_app_id(app_id);
+}
+
+void WayfireToplevel::set_state(uint32_t state)
+{
+    pimpl->set_state(state);
+}
+
+void WayfireToplevel::handle_output_enter(wl_output *output)
+{
+    pimpl->handle_output_enter(output);
+}
+
+void WayfireToplevel::handle_output_leave(wl_output *output)
+{
+    pimpl->handle_output_leave(output);
+}
+
+WayfireWindowList*WayfireToplevel::get_window_list()
+{
+    return pimpl->window_list;
+}
+
 WayfireToplevel::~WayfireToplevel() = default;
 
 using toplevel_t = zwlr_foreign_toplevel_handle_v1*;
-static void handle_toplevel_title(void *data, toplevel_t, const char *title)
+
+/* The toplevel handle proxies are shared by all live window-lists and are
+ * never destroyed, so their listeners must not reference any instance
+ * directly. Events are routed by handle through the maps of the live
+ * window-lists instead. */
+static void for_each_toplevel(toplevel_t handle,
+    std::function<void (WayfireWindowList*, WayfireToplevel*)> func)
 {
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    impl->set_title(title);
+    for (auto *window_list : live_window_lists)
+    {
+        auto it = window_list->toplevels.find(handle);
+        if (it != window_list->toplevels.end())
+        {
+            func(window_list, it->second.get());
+        }
+    }
 }
 
-static void handle_toplevel_app_id(void *data, toplevel_t, const char *app_id)
+static void handle_toplevel_title(void*, toplevel_t handle, const char *title)
 {
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    impl->set_app_id(app_id);
+    for_each_toplevel(handle, [title] (WayfireWindowList*, WayfireToplevel *toplevel)
+    {
+        toplevel->set_title(title);
+    });
 }
 
-static void handle_toplevel_output_enter(void *data, toplevel_t, wl_output *output)
+static void handle_toplevel_app_id(void*, toplevel_t handle, const char *app_id)
 {
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    impl->handle_output_enter(output);
+    for_each_toplevel(handle, [app_id] (WayfireWindowList*, WayfireToplevel *toplevel)
+    {
+        toplevel->set_app_id(app_id);
+    });
 }
 
-static void handle_toplevel_output_leave(void *data, toplevel_t, wl_output *output)
+static void handle_toplevel_output_enter(void*, toplevel_t handle, wl_output *output)
 {
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    impl->handle_output_leave(output);
+    for_each_toplevel(handle, [output] (WayfireWindowList*, WayfireToplevel *toplevel)
+    {
+        toplevel->handle_output_enter(output);
+    });
+}
+
+static void handle_toplevel_output_leave(void*, toplevel_t handle, wl_output *output)
+{
+    for_each_toplevel(handle, [output] (WayfireWindowList*, WayfireToplevel *toplevel)
+    {
+        toplevel->handle_output_leave(output);
+    });
 }
 
 /* wl_array_for_each isn't supported in C++, so we have to manually
@@ -685,7 +800,7 @@ static void array_for_each(wl_array *array, std::function<void(T)> func)
     }
 }
 
-static void handle_toplevel_state(void *data, toplevel_t, wl_array *state)
+static void handle_toplevel_state(void*, toplevel_t handle, wl_array *state)
 {
     uint32_t flags = 0;
     array_for_each<uint32_t>(state, [&flags] (uint32_t st)
@@ -706,53 +821,83 @@ static void handle_toplevel_state(void *data, toplevel_t, wl_array *state)
         }
     });
 
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    impl->set_state(flags);
+    for_each_toplevel(handle, [flags] (WayfireWindowList*, WayfireToplevel *toplevel)
+    {
+        toplevel->set_state(flags);
+    });
 }
 
-static void handle_toplevel_done(void *data, toplevel_t)
+static void handle_toplevel_done(void*, toplevel_t)
 {
 // auto impl = static_cast<WayfireToplevel::impl*> (data);
 }
 
-static void remove_child_from_parent(WayfireToplevel::impl *impl, toplevel_t child)
+static void handle_toplevel_closed(void*, toplevel_t handle)
 {
-    auto parent = impl->get_parent();
-    auto& parent_toplevel = impl->window_list->toplevels[parent];
-    if (child && parent && parent_toplevel)
+    for (auto *window_list : live_window_lists)
     {
-        auto& children = parent_toplevel->get_children();
-        children.erase(std::find(children.begin(), children.end(), child));
+        auto it = window_list->toplevels.find(handle);
+        if (it == window_list->toplevels.end())
+        {
+            continue;
+        }
+
+        auto parent = it->second->get_parent();
+        if (parent)
+        {
+            auto pit = window_list->toplevels.find(parent);
+            if ((pit != window_list->toplevels.end()) && pit->second)
+            {
+                auto& children = pit->second->get_children();
+                children.erase(std::find(children.begin(), children.end(), handle));
+            }
+        }
+
+        window_list->handle_toplevel_closed(handle);
     }
 }
 
-static void handle_toplevel_closed(void *data, toplevel_t handle)
+static void handle_toplevel_parent(void*, toplevel_t handle, toplevel_t parent)
 {
-    // WayfirePanelApp::get().handle_toplevel_closed(handle);
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    remove_child_from_parent(impl, handle);
-    impl->window_list->handle_toplevel_closed(handle);
-}
-
-static void handle_toplevel_parent(void *data, toplevel_t handle, toplevel_t parent)
-{
-    auto impl = static_cast<WayfireToplevel::impl*>(data);
-    if (!parent)
+    for (auto *window_list : live_window_lists)
     {
-        remove_child_from_parent(impl, handle);
-        impl->set_parent(parent);
-        impl->update_visibility();
-        return;
-    }
+        auto it = window_list->toplevels.find(handle);
+        if (it == window_list->toplevels.end())
+        {
+            continue;
+        }
 
-    if (impl->window_list->toplevels[parent])
-    {
-        auto& children = impl->window_list->toplevels[parent]->get_children();
-        children.push_back(handle);
-    }
+        if (!parent)
+        {
+            auto old_parent = it->second->get_parent();
+            if (old_parent)
+            {
+                auto pit = window_list->toplevels.find(old_parent);
+                if ((pit != window_list->toplevels.end()) && pit->second)
+                {
+                    auto& children = pit->second->get_children();
+                    children.erase(std::find(children.begin(), children.end(), handle));
+                }
+            }
 
-    impl->set_parent(parent);
-    impl->update_visibility();
+            it->second->set_parent(nullptr);
+            it->second->update_visibility();
+            continue;
+        }
+
+        auto pit = window_list->toplevels.find(parent);
+        if ((pit != window_list->toplevels.end()) && pit->second)
+        {
+            auto& children = pit->second->get_children();
+            if (std::find(children.begin(), children.end(), handle) == children.end())
+            {
+                children.push_back(handle);
+            }
+        }
+
+        it->second->set_parent(parent);
+        it->second->update_visibility();
+    }
 }
 
 namespace

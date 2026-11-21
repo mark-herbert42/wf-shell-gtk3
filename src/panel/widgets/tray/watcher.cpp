@@ -65,7 +65,15 @@ Watcher::~Watcher()
         Gio::DBus::unwatch_name(item_id);
     }
 
-    watcher_connection->unregister_object(dbus_object_id);
+    // The name-acquisition callback is asynchronous: if the watcher is
+    // destroyed soon after being launched (e.g. the panel is torn down
+    // during monitor churn), it may never have run, in which case there
+    // is nothing to unregister.
+    if (watcher_connection)
+    {
+        watcher_connection->unregister_object(dbus_object_id);
+    }
+
     Gio::DBus::unown_name(dbus_name_id);
 }
 

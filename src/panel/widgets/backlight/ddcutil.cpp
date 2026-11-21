@@ -5,8 +5,10 @@
 #include <iostream>
 #include <thread>
 #include <algorithm>
+#include <memory>
 
 #include "backlight.hpp"
+#include "wf-shell-app.hpp"
 
 #define VCP_BRIGHTNESS_CODE 0x10
 
@@ -19,32 +21,8 @@ void show_err(std::string location, DDCA_Status status)
     }
 }
 
-// Resolve the DRM connector (e.g. "DP-3") for a display ref. ddcutil can hand
-// out a different DDCA_Display_Ref for the same physical monitor between the
-// startup info-list and a connection event, so the connector (not the ref) is
-// the stable identity we use to avoid registering the same monitor twice.
-static std::string connector_for_ref(DDCA_Display_Ref ref)
-{
-    DDCA_Display_Info2 *info = nullptr;
-    DDCA_Status status = ddca_get_display_info2(ref, &info);
-    if (status || !info)
-    {
-        return "";
-    }
-
-    std::string conn = std::string(info->drm_card_connector);
-    free(info);
-
-    auto dash = conn.find("-");
-    if (dash != std::string::npos)
-    {
-        conn = conn.substr(dash + 1);
-    }
-
-    return conn;
-}
-
-class WfLightDdcaControl : public WfLightControl
+class WfLightDdcaControl : public WfLightControl,
+    public std::enable_shared_from_this<WfLightControl>
 {
   private:
     DDCA_Display_Ref ref;
@@ -109,6 +87,11 @@ class WfLightDdcaControl : public WfLightControl
         label.set_text(get_name());
     }
 
+    ~WfLightDdcaControl()
+    {
+        free(info);
+    }
+
     std::string get_connector() override
     {
         return connector;
@@ -131,11 +114,19 @@ class WfLightDdcaControl : public WfLightControl
         brightness_wish = brightness;
 
         // set the value in another thread to not block panel, as it can take a while
-        // even if we accidentally have another call go through, it's no biggie
+        // even if we accidentally have another call go through, it's no biggie.
+        // The thread keeps the control alive via shared_from_this(): if the
+        // monitor is disconnected (control removed) mid-write, the object
+        // stays valid until the write finishes instead of being freed under
+        // the thread.
         if (!wish_pending)
         {
             wish_pending = true;
-            std::thread(writevcp, this).detach();
+            auto self = std::static_pointer_cast<WfLightDdcaControl>(shared_from_this());
+            std::thread([self] ()
+            {
+                self->writevcp();
+            }).detach();
         }
 
         parent->cancel_popover_timeout();
@@ -150,26 +141,26 @@ class WfLightDdcaControl : public WfLightControl
         }
     }
 
-    static void writevcp(WfLightDdcaControl *control)
+    void writevcp()
     {
-        if (control->info == nullptr)
+        if (info == nullptr)
         {
-            control->wish_pending = false;
+            wish_pending = false;
             return;
         }
 
-        double target = control->brightness_wish;
+        double target = brightness_wish;
 
         DDCA_Display_Handle handle;
-        DDCA_Status status = ddca_open_display2(control->info->dref, false, &handle);
+        DDCA_Status status = ddca_open_display2(info->dref, false, &handle);
         if (status)
         {
             show_err("open display", status);
-            control->wish_pending = false;
+            wish_pending = false;
             return;
         }
 
-        uint16_t value = (uint16_t)(control->get_max() * target);
+        uint16_t value = (uint16_t)(get_max() * target);
         uint8_t sh     = value >> 8;
         uint8_t sl     = value & 0xFF;
         status = ddca_set_non_table_vcp_value(handle, VCP_BRIGHTNESS_CODE, sh, sl);
@@ -179,12 +170,12 @@ class WfLightDdcaControl : public WfLightControl
         // value changed again, re-run
         // for this to be infinite recursion, the user needs to constantly keep
         // moving the slider before the write is done, should be safe enough
-        if (control->brightness_wish != target)
+        if (brightness_wish != target)
         {
-            writevcp(control);
+            writevcp();
         }
 
-        control->wish_pending = false;
+        wish_pending = false;
     }
 
     double get_brightness() override
@@ -224,12 +215,18 @@ DdcaSurveillor::DdcaSurveillor()
 
     ddca_enable_dynamic_sleep(true);
 
-    // watch for new valid monitors
-    // when ddcutil implements DDCA_EVENT_CLASS_DPMS, we can handle it
-    status = ddca_register_display_status_callback(on_display_change);
-    show_err("register callback", status);
-    status = ddca_start_watch_displays(DDCA_EVENT_CLASS_DISPLAY_CONNECTION);
-    show_err("start watch displays", status);
+    // NOTE: we deliberately do NOT use ddca_register_display_status_callback()
+    // / ddca_start_watch_displays() here. ddcutil's watcher threads probe the
+    // i2c buses on their own and race with our main-thread API calls; they
+    // have a tendency to segfault when a monitor is disconnected (the gtk4
+    // version dropped them for exactly this reason). Instead we refresh the
+    // whole display list from GDK's monitor-added/monitor-removed events,
+    // which always run on the main thread.
+    mon_list_conn = WayfireShellApp::get().signal_monitor_list_changed().connect(
+        [this] ()
+    {
+        schedule_rescan();
+    });
 
     ddca_enable_verify(false);
     DDCA_Display_Info_List *display_list = NULL;
@@ -239,65 +236,74 @@ DdcaSurveillor::DdcaSurveillor()
     {
         ref_to_controls[display_list->info[i].dref];
     }
+
+    ddca_free_display_info_list(display_list);
 }
 
 DdcaSurveillor::~DdcaSurveillor()
 {
-    ddca_stop_watch_displays(false);
+    if (mon_list_conn.connected())
+    {
+        mon_list_conn.disconnect();
+    }
 }
 
-void DdcaSurveillor::on_display_change(DDCA_Display_Status_Event event)
+void DdcaSurveillor::schedule_rescan()
 {
-    // ddcutil calls this from its own watch thread. All widget bookkeeping
-    // (add_control/rem_control) touches the GTK widget tree and MUST run on
-    // the main thread, otherwise we race with the panel's own callbacks and
-    // segfault (see the gtk4 version's note about ddcutil watcher threads).
-    Glib::signal_idle().connect_once([event] ()
+    // A hotplug emits a burst of monitor events (removed + added, sometimes
+    // several); coalesce them into one (expensive) redetect, and defer it off
+    // GDK's own signal iteration so we never touch ddcutil while GDK is still
+    // tearing down the old monitor.
+    if (rescan_pending)
     {
-        if (event.event_type == DDCA_EVENT_DISPLAY_CONNECTED)
-        {
-            // Displays present at startup are already handled by catch_up_widget.
-            // ddcutil may report the same monitor under a different display ref
-            // on a connection event, so match on the stable connector rather
-            // than the ref to avoid registering (and listing) it twice.
-            std::string conn = connector_for_ref(event.dref);
-            if (!conn.empty())
-            {
-                for (auto& [ref, ctrls] : DdcaSurveillor::get().ref_to_controls)
-                {
-                    for (auto& c : ctrls)
-                    {
-                        if (c->get_connector() == conn)
-                        {
-                            return;
-                        }
-                    }
-                }
-            }
+        return;
+    }
 
-            auto& controls = DdcaSurveillor::get().ref_to_controls[event.dref];
-            for (auto& widget : DdcaSurveillor::get().widgets)
-            {
-                auto control = std::make_shared<WfLightDdcaControl>(widget, event.dref);
-                controls.push_back(control);
-                widget->add_control(control);
-            }
-        } else if (event.event_type == DDCA_EVENT_DISPLAY_DISCONNECTED)
-        {
-            auto it = DdcaSurveillor::get().ref_to_controls.find(event.dref);
-            if (it == DdcaSurveillor::get().ref_to_controls.end())
-            {
-                return;
-            }
-
-            for (auto& control : it->second)
-            {
-                control->get_parent()->rem_control(control.get());
-            }
-
-            DdcaSurveillor::get().ref_to_controls.erase(it);
-        }
+    rescan_pending = true;
+    Glib::signal_idle().connect_once([this] ()
+    {
+        rescan_pending = false;
+        rescan_mccs_monitors();
     });
+}
+
+void DdcaSurveillor::rescan_mccs_monitors()
+{
+    ddca_redetect_displays();
+
+    // ddcutil hands out fresh display refs on every redetect, so refs are
+    // useless as long-term identities: tear everything down and rebuild from
+    // the authoritative list. The widget-level connector dedup guarantees we
+    // still end up with exactly one slider per physical monitor.
+    for (auto& [ref, controls] : ref_to_controls)
+    {
+        for (auto& control : controls)
+        {
+            control->get_parent()->rem_control(control.get());
+        }
+    }
+
+    ref_to_controls.clear();
+
+    DDCA_Display_Info_List *display_list = NULL;
+    ddca_get_display_info_list2(false, &display_list);
+
+    for (int i = 0; i < display_list->ct; i++)
+    {
+        auto ref = display_list->info[i].dref;
+        auto& controls = ref_to_controls[ref];
+
+        for (auto widget : widgets)
+        {
+            auto control = std::make_shared<WfLightDdcaControl>(widget, ref);
+            if (widget->add_control(control))
+            {
+                controls.push_back(control);
+            }
+        }
+    }
+
+    ddca_free_display_info_list(display_list);
 }
 
 void DdcaSurveillor::catch_up_widget(WayfireBacklight *widget)
@@ -305,8 +311,10 @@ void DdcaSurveillor::catch_up_widget(WayfireBacklight *widget)
     for (auto& [ref, controls] : ref_to_controls)
     {
         auto control = std::make_shared<WfLightDdcaControl>(widget, ref);
-        controls.push_back(control);
-        widget->add_control(control);
+        if (widget->add_control(control))
+        {
+            controls.push_back(control);
+        }
     }
 }
 
