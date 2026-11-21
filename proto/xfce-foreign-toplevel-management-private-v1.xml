@@ -25,7 +25,7 @@
     SOFTWARE.
   </copyright>
 
-  <interface name="xfce_foreign_toplevel_manager_private_v1" version="1">
+  <interface name="xfce_foreign_toplevel_manager_private_v1" version="2">
     <description summary="Extensions to wlr-foreign-toplevel-management">
       This protocol advertises extensions to the existing
       wlr-foreign-toplevel-management protocol, and provides a bridge to the
@@ -65,6 +65,11 @@
         zwlr_foreign_toplevel_handle_v1.closed event is emitted, the returned
         xfce_foreign_toplevel_handle_v1 instance will also become inert and
         should be destroyed.
+
+        In version 2 of the protocol, if foreign_toplevel_handle refers to a
+        destroyed instance, instead of a receiving a protocol error, the client
+        will receive an inert xfce_foreign_toplevel_handle_v1 instance, which it
+        should immediately destroy.
       </description>
       <arg name="id" type="new_id" interface="xfce_foreign_toplevel_handle_v1"/>
       <arg name="foreign_toplevel_handle" type="object" interface="zwlr_foreign_toplevel_handle_v1"/>
@@ -81,13 +86,16 @@
     </request>
 
     <enum name="error">
-      <description summary="Protocol errors for the xfce_foreign_toplevel_manager_private_v1 interface"/>
-      <entry name="invalid_handle" value="0" summary="The wlr_foreign_toplevel_handle_v1 is invalid"/>
+      <description summary="Protocol errors for the xfce_foreign_toplevel_manager_private_v1 interface">
+        Note that invalid_handle is racy and is deprecated. It will not be sent
+        for version 2 of the protocol.
+      </description>
+      <entry name="invalid_handle" value="0" summary="The wlr_foreign_toplevel_handle_v1 is invalid" deprecated-since="2"/>
       <entry name="already_bound" value="1" summary="The wlr_foreign_toplevel_handle_v1 already has a bound xfce_foreign_toplevel_handle_v1 instance"/>
     </enum>
   </interface>
 
-  <interface name="xfce_foreign_toplevel_handle_v1" version="1">
+  <interface name="xfce_foreign_toplevel_handle_v1" version="2">
     <enum name="state">
       <description summary="Extended toplevel state information">
         This enumeration includes toplevel states that are not a part of the
@@ -371,7 +379,7 @@
     </event>
   </interface>
 
-  <interface name="xfce_foreign_toplevel_icon_pixels_v1" version="1">
+  <interface name="xfce_foreign_toplevel_icon_pixels_v1" version="2">
     <description summary="A toplevel icon's pixel data">
       Provides the pixel data of a toplevel's icon.
     </description>

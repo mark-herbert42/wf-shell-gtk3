@@ -378,7 +378,7 @@ static void registry_add_object(void *data, wl_registry *registry, uint32_t name
         auto *manager = (xfce_foreign_toplevel_manager_private_v1*)
             wl_registry_bind(registry, name,
             &xfce_foreign_toplevel_manager_private_v1_interface,
-            std::min(version, 1u));
+            std::min(version, 2u));
         window_list->handle_xfce_manager(manager);
     }
 }
