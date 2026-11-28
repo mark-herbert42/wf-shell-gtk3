@@ -22,6 +22,7 @@ class StatusNotifierHost
 
     void on_bus_acquired(const Glib::RefPtr<Gio::DBus::Connection> & connection, const Glib::ustring & name);
     void register_host(const Glib::RefPtr<Gio::AsyncResult> & result);
+    void add_registered_items();
 
   public:
     explicit StatusNotifierHost(WayfireStatusNotifier *tray);

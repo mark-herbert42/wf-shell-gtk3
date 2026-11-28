@@ -45,18 +45,40 @@ void StatusNotifierHost::on_bus_acquired(const Glib::RefPtr<Gio::DBus::Connectio
                     tray->remove_item(item_path.get());
                 }
             });
-            Glib::Variant<std::vector<Glib::ustring>> registred_items_var;
-            watcher_proxy->get_cached_property(registred_items_var, "RegisteredStatusNotifierItems");
-            for (const auto & service : registred_items_var.get())
+            watcher_proxy->signal_properties_changed().connect(
+                [this] (const Gio::DBus::Proxy::MapChangedProperties & changed,
+                        const std::vector<Glib::ustring> &)
             {
-                tray->add_item(service);
-            }
+                if (changed.count("RegisteredStatusNotifierItems"))
+                {
+                    add_registered_items();
+                }
+            });
+            add_registered_items();
         });
     },
         [this] (const Glib::RefPtr<Gio::DBus::Connection> & connection, const Glib::ustring & name)
     {
         Gio::DBus::unwatch_name(watcher_id);
     });
+}
+
+void StatusNotifierHost::add_registered_items()
+{
+    Glib::Variant<std::vector<Glib::ustring>> registred_items_var;
+    watcher_proxy->get_cached_property(registred_items_var, "RegisteredStatusNotifierItems");
+    if (!registred_items_var || !registred_items_var.is_of_type(Glib::VariantType("as")))
+    {
+        // The proxy's property cache is only filled once the watcher's
+        // initial GetProperties roundtrip completes; the
+        // signal_properties_changed handler calls us again when it lands.
+        return;
+    }
+
+    for (const auto & service : registred_items_var.get())
+    {
+        tray->add_item(service);
+    }
 }
 
 StatusNotifierHost::~StatusNotifierHost()
