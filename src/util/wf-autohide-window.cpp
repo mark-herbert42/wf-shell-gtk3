@@ -70,6 +70,23 @@ WayfireAutohidingWindow::WayfireAutohidingWindow(WayfireOutput *output,
         },
     };
     zwf_output_v2_add_listener(output->output, &listener, this);
+
+    /* The compositor computes the hotspot regions when the hotspots are
+     * created. A resolution change does not destroy the output, so without
+     * this watcher the hotspots (and with them the autohide trigger zone)
+     * keep pointing at the old edge of the screen. GDK 3.24 has no signal
+     * for monitor geometry changes, so poll the geometry and recreate the
+     * hotspots when it changes (setup_hotspot() is a cheap no-op while
+     * nothing relevant changed). */
+    hotspot_geometry_watch = Glib::signal_timeout().connect([=] ()
+    {
+        if (output->output && autohide_opt)
+        {
+            setup_hotspot();
+        }
+
+        return true;
+    }, 250);
 }
 
 WayfireAutohidingWindow::~WayfireAutohidingWindow()
@@ -82,6 +99,7 @@ WayfireAutohidingWindow::~WayfireAutohidingWindow()
     pending_show.disconnect();
     pending_hide.disconnect();
     popover_hide.disconnect();
+    hotspot_geometry_watch.disconnect();
 
     if (this->edge_hotspot)
     {
@@ -206,9 +224,18 @@ void WayfireAutohidingWindow::setup_hotspot()
     uint32_t edge = (position == WF_WINDOW_POSITION_TOP) ?
         ZWF_OUTPUT_V2_HOTSPOT_EDGE_TOP : ZWF_OUTPUT_V2_HOTSPOT_EDGE_BOTTOM;
 
-    /* No need to recreate hotspots if nothing relevant changed */
+    Gdk::Rectangle monitor_geom;
+    output->monitor->get_geometry(monitor_geom);
+
+    /* No need to recreate hotspots if nothing relevant changed.
+     * The monitor geometry matters here: the compositor anchors the hotspot
+     * to the output edges as they were when the hotspot was created, so a
+     * resolution change (which keeps the same output) requires recreating
+     * them, even if the panel itself did not change size. */
     if ((this->get_allocated_height() == last_hotspot_height) &&
-        (edge_offset == last_edge_offset) && (edge == (uint32_t)last_hotspot_edge))
+        (edge_offset == last_edge_offset) && (edge == (uint32_t)last_hotspot_edge) &&
+        (monitor_geom.get_width() == last_monitor_width) &&
+        (monitor_geom.get_height() == last_monitor_height))
     {
         return;
     }
@@ -216,6 +243,8 @@ void WayfireAutohidingWindow::setup_hotspot()
     this->last_hotspot_height = get_allocated_height();
     this->last_edge_offset    = edge_offset;
     this->last_hotspot_edge   = edge;
+    this->last_monitor_width  = monitor_geom.get_width();
+    this->last_monitor_height = monitor_geom.get_height();
 
     if (this->edge_hotspot)
     {
