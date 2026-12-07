@@ -110,9 +110,6 @@ menu_min_content_height = 500
 # image file to use as the menu icon
 # menu_icon = /usr/share/wayfire/icons/wayfire.png
 
-# command run when the logout button is clicked
-menu_logout_command = wayland-logout
-
 
 # Configuration for the volume widget
 # Number of seconds volume popover will display

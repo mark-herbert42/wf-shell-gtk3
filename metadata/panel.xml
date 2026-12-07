@@ -214,11 +214,6 @@
 		<_short>Show Application Categories</_short>
 		<default>false</default>
 	</option>
-	<option name="menu_logout_command" type="string">
-		<_short>Menu Logout Command</_short>
-		<_long>If not specified, a default logout interface will be used.</_long>
-		<default></default>
-	</option>
 	<option name="logout_command" type="string">
 		<_short>Logout Button Command</_short>
 		<default>wayland-logout</default>

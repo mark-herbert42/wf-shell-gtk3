@@ -172,7 +172,6 @@ class WayfireMenu : public WayfireWidget
         "Settings", "System", "Utility", "Hidden"
     };
 
-    WfOption<std::string> menu_logout_command{"panel/menu_logout_command"};
     WfOption<bool> fuzzy_search_enabled{"panel/menu_fuzzy_search"};
     WfOption<std::string> panel_position{"panel/position"};
     WfOption<std::string> menu_icon{"panel/menu_icon"};

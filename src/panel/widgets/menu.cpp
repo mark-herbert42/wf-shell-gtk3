@@ -867,13 +867,9 @@ WayfireLogoutUI::WayfireLogoutUI()
 void WayfireMenu::on_logout_click()
 {
     button->get_popover()->hide();
-    if (!std::string(menu_logout_command).empty())
-    {
-        g_spawn_command_line_async(std::string(menu_logout_command).c_str(), NULL);
-        return;
-    }
 
-    /* If no command specified for logout, show our own logout window */
+    /* Always show the built-in logout window; the individual actions are
+     * driven by their own per-action command options inside WayfireLogoutUI */
     logout_ui->ui.present();
     logout_ui->ui.show_all();
     logout_ui->bg.show_all();
